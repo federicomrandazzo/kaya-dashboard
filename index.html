@@ -2759,11 +2759,12 @@ function finPagadosLocal(){
   try{ const c=JSON.parse(localStorage.getItem('kayaPagadosCache')||'null'); if(c&&Date.now()-c.ts<30*60*1000) return new Set(c.filas); }catch(e){}
   return new Set();
 }
-function finPagos(){
+function finPagos(excluir){
+  excluir=excluir||FIN_EXCLUIR; // la proyección diaria pasa una lista más corta (incluye proveedores y retiros)
   const pagadosLocal=finPagadosLocal();
   const items=DATA.finanzas.filter(r=>{
     const f=(r['FUENTE']||'').trim();
-    if(!f||FIN_EXCLUIR.includes(f)) return false;
+    if(!f||excluir.includes(f)) return false;
     if(pagadosLocal.has(r._fila)) return false;
     const pagadoKey=Object.keys(r).find(k=>/pagado/i.test(k));
     if(pagadoKey&&(r[pagadoKey]||'').trim()) return false;
@@ -3276,9 +3277,11 @@ function renderFinanzas(){
     <div class="tab ${finTab==='tablero'?'active':''}" onclick="setFinTab('tablero')">Tablero de control</div>
     <div class="tab ${finTab==='pagar'?'active':''}" onclick="setFinTab('pagar')">Lista de gastos por pagar</div>
     <div class="tab ${finTab==='almanaque'?'active':''}" onclick="setFinTab('almanaque')">Almanaque de cheques</div>
+    <div class="tab ${finTab==='proy'?'active':''}" onclick="setFinTab('proy')">Proyección del mes</div>
   </div>`;
 
   if(finTab==='almanaque'){ el.innerHTML=finTabs+finAlmanaque(pagos,hoy); return; }
+  if(finTab==='proy'){ el.innerHTML=finTabs+finProyeccion(hoy,cuentasRows,saldosFecha); return; }
 
   if(finTab==='pagar'){
     const listaRows=pagos.map(p=>{
@@ -3318,6 +3321,302 @@ function renderFinanzas(){
   }
 
   el.innerHTML=finTabs+kpis+kpiDet+saldosT+(conPagos?curva+agenda:avisoRec);
+}
+
+// ── PROYECCIÓN DE CAJA DIARIA (pedido de Federico, 22/11/2026) ──────
+// Responde a Ry "¿cómo vamos a estar cada día del mes?". Consolida todas las cuentas.
+// Ingresos: SOLO Tienda Nube (decisión de Federico: ni ML ni mayorista). MP acredita en el
+// momento, así que la venta de cada día entra ese día, neta de lo que descuenta la plataforma.
+// Egresos: lo cargado en el recopilador (incluye 05. PROVEEDORES = pagos a Nacho que planifica Ry)
+// + estimaciones marcadas como tales para lo que todavía no está cargado.
+// Los valores de PROY_CFG son los que ve todo el mundo; lo que se toca en pantalla queda solo
+// en ese dispositivo (localStorage) para simular.
+const PROY_CFG = {
+  // Venta TN esperada del mes (escenario "esperado"), con IVA y neta de envíos (mismo criterio que Ventas).
+  // Sin valor = automático (mes en curso: lo vendido + ritmo de los últimos 14 días; otros: promedio 3 meses).
+  ventaMes: { '2026-12': 320000000 },
+  escenarios: [['flojo','Flojo',0.85],['esperado','Esperado',1],['bueno','Bueno',1.15]],
+  diaAguinaldo: 18,     // tope legal del SAC de diciembre / junio
+  diaRetiros: 10,
+};
+// Peso de cada día de la semana en la venta (dom..sáb) — ago-oct 2026, Dux.
+const PROY_PESO_DSEM = [1.12, 1.17, 0.93, 0.85, 0.94, 0.97, 0.87];
+// Fechas que se apartan de su día de la semana (mm-dd → multiplicador). Diciembre sale de dic 2025 (Dux):
+// la 1ª semana arrastra el Black Friday (30% del mes), la 3ª cae a la mitad, pico 22-23 antes de Navidad
+// y del 24 en adelante flojo. Se usa la forma por tramos, no día por día (las promos de 2025 no se repiten igual).
+const PROY_PESO_FECHA = (()=>{
+  const o={}, tramo=(d1,d2,f)=>{ for(let d=d1;d<=d2;d++) o['12-'+String(d).padStart(2,'0')]=f; };
+  tramo(1,7,1.33); tramo(8,14,1.06); tramo(15,21,0.77); tramo(22,23,1.34); tramo(24,25,0.86); tramo(26,31,0.74);
+  return o;
+})();
+const PROY_FUENTES_EXCLUIR = ['01. SALDOS']; // la proyección SÍ cuenta proveedores (Nacho) y retiros
+let proyEsc = 'esperado';
+let proyMesSel = '';
+function setProyEsc(e){ proyEsc=e; renderFinanzas(); }
+function setProyMes(m){ proyMesSel=m; renderFinanzas(); }
+function proyGet(k,def){ try{ const v=localStorage.getItem('proy_'+k); if(v!==null&&v!=='') return +v; }catch(e){} return def; }
+function proySet(k,v){ try{ if(v===null) localStorage.removeItem('proy_'+k); else localStorage.setItem('proy_'+k,String(v)); }catch(e){} renderFinanzas(); }
+function proyToggleDet(id){ const r=document.getElementById(id); if(r) r.style.display=r.style.display==='none'?'':'none'; }
+function proyNumIn(s){ return parseFloat(String(s).replace(/[^\d,.\-]/g,'').replace(/\./g,'').replace(',','.'))||0; }
+
+function finProyeccion(hoy,cuentasRows,saldosFecha){
+  const DAY=86400000;
+  const fF=d=>`${String(d.getDate()).padStart(2,'0')}/${String(d.getMonth()+1).padStart(2,'0')}`;
+  const DSEM=['dom','lun','mar','mié','jue','vie','sáb'];
+  const MES=['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
+  const ym=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+  const sumV=p=>DATA.ventas.filter(r=>r['periodo']===p).reduce((s,r)=>s+num(r['importe_neto']),0);
+
+  // ── Mes a proyectar: el en curso o el próximo (desde el 20 abre en el próximo) ──
+  const mesCur=ym(hoy), mesProx=ym(new Date(hoy.getFullYear(),hoy.getMonth()+1,1));
+  if(!proyMesSel) proyMesSel=hoy.getDate()>=20?mesProx:mesCur;
+  const mesObj=proyMesSel===mesCur?mesCur:mesProx;
+  const [yO,mO]=mesObj.split('-').map(Number);
+  const iniMes=new Date(yO,mO-1,1), finMes=new Date(yO,mO,0);
+  const fechaDe=i=>new Date(hoy.getFullYear(),hoy.getMonth(),hoy.getDate()+i);
+  const nDias=Math.round((finMes-hoy)/DAY);        // día 0 = hoy … nDias = último del mes objetivo
+  const meses=[...new Set(Array.from({length:nDias+1},(_,i)=>ym(fechaDe(i))))];
+  const mesNombre=m=>{ const [y,mm]=m.split('-').map(Number); return MES[mm-1]+' '+y; };
+
+  // ── Supuestos de la plataforma: % sobre venta TN de los últimos 3 meses cerrados del EERR ──
+  const edrP=[...new Set(DATA.edrData.map(r=>r['periodo']))].filter(p=>p<mesCur).sort().slice(-3);
+  const edrS=(conc,rubro,unidad)=>DATA.edrData.filter(r=>edrP.includes(r['periodo'])&&r['concepto']===conc&&(!rubro||r['RUBRO']===rubro)&&(!unidad||r['unidad de negocio']===unidad)).reduce((s,r)=>s+Math.abs(num(r['importe eerr'])),0);
+  const vtaTN3=edrS('01. ventas',null,'01. tienda nube');
+  const rubEnv=[...new Set(DATA.edrData.map(r=>r['RUBRO']))].find(r=>/^env/i.test(r||''))||'envíos';
+  const pctCobCalc=+(vtaTN3?edrS('03. gastos','costo de cobranza')/vtaTN3*100:14).toFixed(1);
+  const pctEnvCalc=+(vtaTN3?edrS('03. gastos',rubEnv)/vtaTN3*100:4).toFixed(1);
+  const pctCob=proyGet('pctCob',pctCobCalc), pctEnv=proyGet('pctEnv',pctEnvCalc);
+  // Compras de mercadería e insumos: en régimen se paga más o menos lo que se consume → costo de ventas / venta TN
+  const pctCmvCalc=+(vtaTN3?edrS('02. costo de ventas',null,'01. tienda nube')/vtaTN3*100:24).toFixed(1);
+  const pctCmv=proyGet('pctCmv',pctCmvCalc);
+
+  // ── Venta esperada: total del mes repartido por día de la semana y fechas especiales ──
+  const peso=d=>PROY_PESO_DSEM[d.getDay()]*(PROY_PESO_FECHA[`${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`]||1);
+  const diasDelMes=m=>{ const [y,mm]=m.split('-').map(Number); const n=new Date(y,mm,0).getDate(); return Array.from({length:n},(_,i)=>new Date(y,mm-1,i+1)); };
+  const diariaTN=(DATA.diaria||[]).filter(r=>(r['canal']||'').trim()==='TN');
+  const ult14=diariaTN.filter(r=>{ const f=finDate(r['fecha']); return f&&f<hoy&&f>=new Date(hoy.getTime()-14*DAY); });
+  const ritmo14=ult14.length?ult14.reduce((s,r)=>s+num(r['importe']),0)/ult14.length:0;
+  const prom3=(()=>{ const ps=[...new Set(DATA.ventas.map(r=>r['periodo']))].filter(p=>p<mesCur).sort().slice(-3); return ps.length?ps.reduce((s,p)=>s+sumV(p),0)/ps.length:0; })();
+  const vendidoCur=sumV(mesCur);
+  const ventaInfo={};
+  meses.forEach(m=>{
+    let auto, origen;
+    if(m===mesCur){
+      const restantes=diasDelMes(m).filter(d=>d>hoy);
+      const base=ritmo14||prom3/30;
+      auto=vendidoCur+base*restantes.reduce((s,d)=>s+peso(d),0)/1;
+      origen=ritmo14?`lo vendido + ritmo de los últimos 14 días (${pesos(ritmo14)}/día)`:'lo vendido + promedio diario de 3 meses';
+    } else { auto=prom3; origen='promedio de los últimos 3 meses'; }
+    const cfg=PROY_CFG.ventaMes[m];
+    const modelo=cfg!=null?cfg:Math.round(auto/100000)*100000;
+    ventaInfo[m]={modelo,origen:cfg!=null?'definida en el modelo':origen,valor:proyGet('venta_'+m,modelo)};
+  });
+
+  // ── Egresos cargados (recopilador: impagos con COMPUTABLE=SI, incluye proveedores) ──
+  const cargados=finPagos(PROY_FUENTES_EXCLUIR).filter(p=>p.fecha<=finMes);
+  // Todas las filas (pagadas incluidas) para ver qué se repite mes a mes
+  const filas=DATA.finanzas.map(r=>({fuente:(r['FUENTE']||'').trim(),prov:(r['PROVEEDOR']||'').trim(),conc:(r['CONCEPTO']||'').trim(),monto:Math.abs(num(r['IMPORTE'])),fecha:finDate(r['FECHA ESTIMADA']),cuenta:(r['CUENTA']||'').trim()})).filter(r=>r.fecha&&r.monto>0);
+  const estimados=[];
+  const usarRep=proyGet('repetir',1)===1;
+  meses.forEach(m=>{
+    const [y,mm]=m.split('-').map(Number);
+    const ant=ym(new Date(y,mm-2,1));
+    const filasM=filas.filter(r=>ym(r.fecha)===m), filasAnt=filas.filter(r=>ym(r.fecha)===ant);
+    // (a) Gastos fijos del mes anterior que todavía no están cargados en este mes → misma fecha y monto
+    if(usarRep){
+      const k=r=>(r.prov+'|'+r.conc).toLowerCase();
+      const yaM=new Set(filasM.filter(r=>/^03/.test(r.fuente)).map(k));
+      const vistos=new Set();
+      filasAnt.filter(r=>/^03/.test(r.fuente)&&!yaM.has(k(r))).forEach(r=>{
+        const kk=k(r)+'|'+r.cuenta; if(vistos.has(kk)) return; vistos.add(kk);
+        const monto=filasAnt.filter(x=>/^03/.test(x.fuente)&&k(x)+'|'+x.cuenta===kk).reduce((s,x)=>s+x.monto,0);
+        const f=new Date(y,mm-1,Math.min(r.fecha.getDate(),new Date(y,mm,0).getDate()));
+        if(f<hoy) return;
+        const lab=/laboral/i.test(r.conc);
+        estimados.push({fecha:f,monto,label:(r.prov||r.conc)+(r.conc&&r.prov?' · '+r.conc:''),fuente:'repite '+MES[(mm+10)%12],cuenta:r.cuenta,est:true,grupo:lab?'sueldos':'gastos fijos'});
+      });
+    }
+    // (b) Aguinaldo (junio y diciembre) si no está cargado: medio sueldo de cada uno, mes anterior
+    if((mm===6||mm===12)&&!filasM.some(r=>/aguinaldo|\bsac\b/i.test(r.prov+' '+r.conc))){
+      const sueldos=filasAnt.filter(r=>/laboral/i.test(r.conc)&&!/fede|honorario|sipssa/i.test(r.prov)).reduce((s,r)=>s+r.monto,0);
+      const base=Math.round(sueldos/2/100000)*100000;
+      const monto=proyGet('aguinaldo_'+m,base);
+      const f=new Date(y,mm-1,PROY_CFG.diaAguinaldo);
+      if(monto>0&&f>=hoy) estimados.push({fecha:f,monto,label:'Aguinaldo',fuente:'medio sueldo de '+MES[mm-2],cuenta:'',est:true,grupo:'aguinaldo',editable:'aguinaldo_'+m,base});
+    }
+    // (c) Retiros de socios (solo si se definen)
+    const ret=proyGet('retiros_'+m,0);
+    if(ret>0){ const f=new Date(y,mm-1,PROY_CFG.diaRetiros); if(f>=hoy) estimados.push({fecha:f,monto:ret,label:'Retiros de socios',fuente:'supuesto',cuenta:'',est:true,grupo:'retiros'}); }
+  });
+  // (d) Publicidad: después del último día cargado sigue el último gasto diario
+  const pub=filas.filter(r=>/PUBLICIDAD/i.test(r.fuente));
+  const ultPub=pub.length?pub.reduce((a,b)=>b.fecha>a.fecha?b:a):null;
+  const pubDiaBase=ultPub?pub.filter(r=>r.fecha.getTime()===ultPub.fecha.getTime()).reduce((s,r)=>s+r.monto,0):0;
+  const pubDia=proyGet('pubDia',pubDiaBase);
+  if(pubDia>0) for(let i=0;i<=nDias;i++){ const f=fechaDe(i); if(!ultPub||f>ultPub.fecha) estimados.push({fecha:f,monto:pubDia,label:'Publicidad',fuente:'sigue el último gasto diario',cuenta:'MP Ry',est:true,grupo:'publicidad'}); }
+  // (e) Compras que faltan cargar: costo de ventas esperado del mes − cheques y pagos a proveedores ya cargados
+  //     (cuando Ry carga los pagos a Nacho en 05. PROVEEDORES, esta estimación baja sola). Se reparte los viernes.
+  const compras={};
+  meses.forEach(m=>{
+    const [y,mm]=m.split('-').map(Number);
+    const vi=ventaInfo[m];
+    const ventaRest=m===mesCur?Math.max(0,vi.valor-vendidoCur):vi.valor;
+    const desde=m===mesCur?hoy:new Date(y,mm-1,1), hasta=new Date(y,mm,0);
+    const cargadoCompras=cargados.filter(p=>/^0[25]/.test(p.fuenteRaw)&&p.fecha>=desde&&p.fecha<=hasta).reduce((s,p)=>s+p.monto,0);
+    const necesario=ventaRest*pctCmv/100, falta=Math.max(0,necesario-cargadoCompras);
+    compras[m]={necesario,cargadoCompras,falta};
+    const viernes=[]; for(let d=new Date(desde);d<=hasta;d=new Date(d.getFullYear(),d.getMonth(),d.getDate()+1)) if(d.getDay()===5&&d>hoy) viernes.push(d);
+    if(!viernes.length&&hasta>hoy) viernes.push(hasta);
+    if(falta>0) viernes.forEach(d=>estimados.push({fecha:d,monto:falta/viernes.length,label:'Compras de mercadería e insumos',fuente:`${String(pctCmv).replace('.',',')}% de la venta, menos lo ya cargado`,cuenta:'',est:true,grupo:'compras (Nacho e insumos)'}));
+  });
+
+  // ── Simulación día por día ──
+  const saldoIni=cuentasRows.reduce((s,r)=>s+r.saldo,0);
+  const netoPct=1-(pctCob+pctEnv)/100;
+  const simular=mult=>{
+    let saldo=saldoIni; const out=[];
+    for(let i=0;i<=nDias;i++){
+      const f=fechaDe(i), m=ym(f);
+      let venta=0;
+      if(i>0){ // hoy no suma: los saldos ya traen lo cobrado
+        const vi=ventaInfo[m];
+        const dias=m===mesCur?diasDelMes(m).filter(d=>d>hoy):diasDelMes(m);
+        const objetivo=m===mesCur?Math.max(0,vi.valor-vendidoCur):vi.valor;
+        venta=objetivo*mult*peso(f)/dias.reduce((s,d)=>s+peso(d),0);
+      }
+      const ingreso=venta*netoPct;
+      const eg=[...cargados.filter(p=>i===0?p.fecha<=f:p.fecha.getTime()===f.getTime()),...estimados.filter(p=>p.fecha.getTime()===f.getTime())];
+      const egT=eg.reduce((s,p)=>s+p.monto,0);
+      saldo+=ingreso-egT;
+      out.push({i,f,venta,ingreso,eg,egT,saldo,oper:saldo-PISO_RESERVA});
+    }
+    // margen para un pago extra ese día sin tocar la reserva = mínimo del disponible desde ese día al fin del mes
+    let min=Infinity; for(let k=out.length-1;k>=0;k--){ min=Math.min(min,out[k].oper); out[k].extra=min; }
+    return out;
+  };
+  const sims={}; PROY_CFG.escenarios.forEach(([k,,mult])=>sims[k]=simular(mult));
+  const S=sims[proyEsc]||sims.esperado;
+  const escLabel=(PROY_CFG.escenarios.find(e=>e[0]===proyEsc)||['','Esperado'])[1].toLowerCase();
+  const enMes=S.filter(d=>d.f>=iniMes);
+  const peor=enMes.reduce((a,b)=>b.oper<a.oper?b:a,enMes[0]);
+  const fin=S[S.length-1];
+  const ingMes=enMes.reduce((s,d)=>s+d.ingreso,0), egMes=enMes.reduce((s,d)=>s+d.egT,0);
+  const ventaMesEsc=enMes.reduce((s,d)=>s+d.venta,0)+(mesObj===mesCur?vendidoCur:0);
+  const diasRojo=enMes.filter(d=>d.oper<0);
+  const previos=S.filter(d=>d.f<iniMes);
+  const saldoAlIni=previos.length?previos[previos.length-1].saldo:saldoIni;
+  const estMes=estimados.filter(p=>p.fecha>=iniMes&&p.fecha<=finMes);
+  const estMesT=estMes.reduce((s,p)=>s+p.monto,0);
+  const colOp=v=>v>=PISO_RESERVA*0.1?'#27ae60':v>=0?'#e67e22':'var(--accent3)';
+  const conSigno=v=>v>=0?pesos(v):'−'+pesos(-v);
+
+  // ── Controles ──
+  const btn=(on,js,l)=>`<button onclick="${js}" style="padding:4px 14px;border-radius:20px;border:1px solid ${on?'var(--accent)':'var(--border)'};background:${on?'var(--accent)':'transparent'};color:${on?'#fff':'var(--muted)'};font-size:11px;cursor:pointer;font-family:inherit;">${l}</button>`;
+  const saldosViejos=(()=>{ const f=finDate((saldosFecha||'').replace(/\s*\(.*\)/,'')); return f?Math.round((hoy-f)/DAY):null; })();
+  const controles=`<div style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;margin-bottom:16px;">
+    <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><span style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:0.06em;">Mes</span>${btn(mesObj===mesCur,`setProyMes('${mesCur}')`,'Resto de '+MES[hoy.getMonth()])}${btn(mesObj===mesProx,`setProyMes('${mesProx}')`,mesNombre(mesProx))}</span>
+    <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><span style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:0.06em;">Ventas</span>${PROY_CFG.escenarios.map(([k,l,m])=>btn(proyEsc===k,`setProyEsc('${k}')`,l+(m!==1?` (${m>1?'+':'−'}${Math.round(Math.abs(m-1)*100)}%)`:''))).join('')}</span>
+  </div>
+  ${saldosViejos!==null&&saldosViejos>3?`<div style="margin-bottom:14px;padding:10px 14px;background:#fdf3f1;border:1px solid #e8c8c0;border-radius:8px;font-size:12px;color:#8a3324;">⚠ La proyección arranca de los saldos cargados el <b>${saldosFecha}</b> (hace ${saldosViejos} días). Actualizalos en el Tablero de control para que el punto de partida sea real.</div>`:''}`;
+
+  // ── KPIs ──
+  const kpis=`<div class="fin-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px;">
+    ${pubKPI(mesObj===mesCur?'En cuentas hoy':'En cuentas al arrancar',pesos(saldoAlIni),mesObj===mesCur?'saldos cargados'+(saldosFecha?' al '+saldosFecha:''):`proyectado al 01/${String(mO).padStart(2,'0')} · hoy ${pesos(saldoIni)}`)}
+    ${pubKPI('Venta TN del mes',pesos(ventaMesEsc),'escenario '+escLabel+(mesObj===mesCur?' · ya vendido '+pesos(vendidoCur):''),'var(--accent2)')}
+    ${pubKPI('Entra a las cuentas',pesos(ingMes),`neto de comisión MP y envíos (${(pctCob+pctEnv).toFixed(1).replace('.',',')}%)`,'#27ae60')}
+    ${pubKPI('Sale de las cuentas',pesos(egMes),`${pesos(egMes-estMesT)} cargado + ${pesos(estMesT)} estimado`,'var(--accent3)')}
+    ${pubKPI('Día más ajustado',peor?DSEM[peor.f.getDay()]+' '+fF(peor.f):'—',peor?`en cuentas ${pesos(peor.saldo)} · ${peor.oper>=0?pesos(peor.oper)+' sobre':pesos(-peor.oper)+' bajo'} el piso`:'',peor?colOp(peor.oper):'')}
+    ${pubKPI('Cierre del mes',pesos(fin.saldo),`en cuentas el ${fF(finMes)} · disponible ${conSigno(fin.oper)}`,colOp(fin.oper))}
+  </div>
+  ${diasRojo.length
+    ?`<div style="margin-bottom:22px;padding:10px 14px;background:#fdf3f1;border:1px solid #e8c8c0;border-radius:8px;font-size:12px;color:#8a3324;">⚠ En el escenario ${escLabel} se toca la reserva ${diasRojo.length} ${diasRojo.length===1?'día':'días'} (primero el ${DSEM[diasRojo[0].f.getDay()]} ${fF(diasRojo[0].f)}). Hay que correr pagos o fondear antes.</div>`
+    :`<div style="margin-bottom:22px;padding:10px 14px;background:#eef7f0;border:1px solid #c6e3cd;border-radius:8px;font-size:12px;color:#1e6b3a;">● En el escenario ${escLabel} no se toca la reserva en ${MES[mO-1]}. El margen más chico es ${pesos(peor.oper)} el ${DSEM[peor.f.getDay()]} ${fF(peor.f)}.</div>`}`;
+
+  // ── Curva: disponible operativo con franja flojo–bueno ──
+  const W=760,H=250,PL=60,PR=14,PT=18,PB=30,CW=W-PL-PR,CH=H-PT-PB;
+  const all=[...sims.flojo,...sims.bueno,...S].map(d=>d.oper);
+  const yMax=Math.max(...all,1)*1.08, yMin=Math.min(Math.min(...all)*1.08,-yMax*0.08);
+  const X=i=>PL+(nDias?i/nDias:0)*CW, Y=v=>PT+(yMax-v)/(yMax-yMin)*CH;
+  const F9='font-size="9" font-family="Red Hat Display,sans-serif"';
+  let g='';
+  [0,.25,.5,.75,1].forEach(t=>{ const v=yMin+t*(yMax-yMin), y=Y(v); g+=`<line x1="${PL}" y1="${y.toFixed(1)}" x2="${W-PR}" y2="${y.toFixed(1)}" stroke="#e8dfc8"/><text x="${PL-6}" y="${(y+3.5).toFixed(1)}" text-anchor="end" fill="#9a8a6a" ${F9}>${v<0?'−':''}$${Math.abs(v/1e6).toFixed(0)}M</text>`; });
+  if(previos.length){ const x=X(previos.length); g+=`<rect x="${x.toFixed(1)}" y="${PT}" width="${(W-PR-x).toFixed(1)}" height="${CH}" fill="#b89021" opacity="0.05"/><line x1="${x.toFixed(1)}" y1="${PT}" x2="${x.toFixed(1)}" y2="${PT+CH}" stroke="#d4c5a0" stroke-dasharray="3 3"/><text x="${(x+4).toFixed(1)}" y="${PT+10}" fill="#9a8a6a" ${F9}>${MES[mO-1]}</text>`; }
+  g+=`<line x1="${PL}" y1="${Y(0).toFixed(1)}" x2="${W-PR}" y2="${Y(0).toFixed(1)}" stroke="var(--accent3)" stroke-width="1.4" stroke-dasharray="6 4"/><text x="${W-PR}" y="${(Y(0)-5).toFixed(1)}" text-anchor="end" fill="#c0392b" font-weight="600" ${F9}>$0 · acá se toca la reserva</text>`;
+  const pathOf=arr=>arr.map(d=>`${X(d.i).toFixed(1)} ${Y(d.oper).toFixed(1)}`).join(' L ');
+  const band=`M ${pathOf(sims.bueno)} L ${pathOf(sims.flojo.slice().reverse())} Z`;
+  let xl='';
+  S.forEach(d=>{ const dd=d.f.getDate(); if(d.i===0||(d.f>=iniMes&&(dd===1||dd%5===0)&&dd<=30)) xl+=`<text x="${X(d.i).toFixed(1)}" y="${H-10}" text-anchor="middle" fill="#9a8a6a" ${F9}>${d.i===0?'hoy':fF(d.f)}</text>`; });
+  const mk=peor?`<circle cx="${X(peor.i).toFixed(1)}" cy="${Y(peor.oper).toFixed(1)}" r="4.5" fill="${peor.oper<0?'var(--accent3)':'#8a6d10'}"/><text x="${X(peor.i).toFixed(1)}" y="${(Y(peor.oper)+17).toFixed(1)}" text-anchor="middle" fill="#5a4a2a" font-size="9.5" font-weight="700" font-family="Red Hat Display,sans-serif">${fF(peor.f)} · ${peor.oper<0?'−':''}$${Math.abs(peor.oper/1e6).toFixed(1).replace('.',',')}M</text>`:'';
+  const curva=`<div class="subsection" style="margin-bottom:26px;">
+    <div class="subsection-label" style="margin-bottom:10px;">Disponible operativo día por día <span style="font-weight:400;color:var(--muted);text-transform:none;letter-spacing:normal;">· todas las cuentas menos los ${pesos(PISO_RESERVA)} de reserva · la franja va del escenario flojo al bueno</span></div>
+    <div class="linechart-wrap"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" style="width:100%;max-height:${H}px;">${g}<path d="${band}" fill="#b89021" opacity="0.15"/><path d="M ${pathOf(S)}" fill="none" stroke="#b89021" stroke-width="2.4"/>${mk}${xl}</svg></div>
+  </div>`;
+
+  // ── Tabla día por día ──
+  const filaDia=(d,label)=>{
+    const id='proy-det-'+d.i;
+    const det=d.eg.slice().sort((a,b)=>b.monto-a.monto).map(p=>`<div style="display:flex;justify-content:space-between;gap:10px;padding:2px 0;font-size:11px;"><span>${p.fecha<hoy?'<span style="color:var(--accent3);">vencido · </span>':''}${p.label} <span style="color:var(--muted);font-size:10px;">· ${p.fuente}${p.cuenta?' · '+p.cuenta:''}</span>${p.est?' <span class="pill" style="background:#fff6dc;color:#8a6d10;border:1px solid #ecd9a0;font-size:9px;">estimado</span>':''}</span><span style="font-variant-numeric:tabular-nums;white-space:nowrap;">${pesos(p.monto)}</span></div>`).join('');
+    const grande=d.eg.some(p=>p.monto>=UMBRAL_GRANDE);
+    const td='padding:6px 10px;text-align:right;font-variant-numeric:tabular-nums;font-size:12px;';
+    return `<tr style="border-bottom:1px solid #f0ead8;${d.oper<0?'background:#fdf3f1;':d.f.getDay()===0?'background:#faf7ef;':''}">
+      <td style="padding:6px 10px;font-size:12px;white-space:nowrap;">${label||DSEM[d.f.getDay()]+' '+fF(d.f)}</td>
+      <td style="${td}color:var(--muted);">${d.venta?pesos(d.venta):'—'}</td>
+      <td style="${td}color:#27ae60;">${d.ingreso?'+'+pesos(d.ingreso):'—'}</td>
+      <td style="${td}white-space:nowrap;${d.eg.length?'cursor:pointer;':''}color:${grande?'var(--accent3)':'var(--text)'};font-weight:${grande?700:400};" ${d.eg.length?`onclick="proyToggleDet('${id}')" title="ver los pagos"`:''}>${d.egT?'−'+pesos(d.egT)+` <span style="font-size:9px;color:var(--muted);">▾${d.eg.length}</span>`:'—'}</td>
+      <td style="${td}font-weight:600;">${pesos(d.saldo)}</td>
+      <td style="${td}color:${colOp(d.oper)};font-weight:600;">${conSigno(d.oper)}</td>
+      <td style="${td}font-size:11px;color:${d.extra>0?'var(--muted)':'var(--accent3)'};">${d.extra>0?pesos(d.extra):'$0'}</td>
+    </tr>${d.eg.length?`<tr id="${id}" style="display:none;background:#fcfaf4;"><td></td><td colspan="6" style="padding:6px 10px 10px;">${det}</td></tr>`:''}`;
+  };
+  let filasH='';
+  if(previos.length){ // de hoy al último día del mes en curso: una sola fila (es el camino al saldo de arranque)
+    const ult=previos[previos.length-1];
+    filasH+=filaDia({i:'pre',f:hoy,venta:previos.reduce((s,d)=>s+d.venta,0),ingreso:previos.reduce((s,d)=>s+d.ingreso,0),eg:previos.flatMap(d=>d.eg),egT:previos.reduce((s,d)=>s+d.egT,0),saldo:ult.saldo,oper:ult.oper,extra:Math.min(...previos.map(d=>d.extra))},`<span style="color:var(--muted);">hoy ${fF(hoy)} → ${fF(ult.f)}</span>`);
+  }
+  filasH+=enMes.map(d=>filaDia(d)).join('');
+  const TH=(t,al,tip)=>`<th style="text-align:${al||'right'};font-size:10px;padding:7px 10px;"${tip?` title="${tip}"`:''}>${t}</th>`;
+  const tabla=`<div class="subsection" style="margin-bottom:26px;">
+    <div class="subsection-label" style="margin-bottom:10px;">Día por día · ${MES[mO-1]} <span style="font-weight:400;color:var(--muted);text-transform:none;letter-spacing:normal;">· tocá lo que sale para ver qué se paga</span></div>
+    <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow-x:auto;">
+      <table style="width:100%;border-collapse:collapse;font-family:'Red Hat Display',sans-serif;min-width:720px;">
+        <thead><tr style="border-bottom:2px solid #d4c5a0;">${TH('Día','left')}${TH('Venta TN esperada')}${TH('Entra (neto)')}${TH('Sale')}${TH('En cuentas')}${TH('Disponible operativo')}${TH('Margen para un pago extra',null,'Lo máximo que se puede pagar de más ese día sin tocar la reserva en lo que queda del mes')}</tr></thead>
+        <tbody>${filasH}</tbody>
+      </table>
+    </div>
+    <div style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.6;">«Margen para un pago extra»: cuánto se puede pagar de más ese día (un cheque, una compra grande) sin perforar el piso en ningún día que queda del mes.</div>
+  </div>`;
+
+  // ── Supuestos (lo que se cambia queda solo en este dispositivo) ──
+  const inp=(key,val,base,esPesos,suf)=>{
+    const mod=Math.abs(val-base)>0.0001;
+    const show=esPesos?pesos(val):String(val).replace('.',',');
+    return `<input class="v-select" value="${show}" inputmode="decimal" onchange="proySet('${key}',proyNumIn(this.value))" style="width:${esPesos?130:60}px;text-align:right;font-variant-numeric:tabular-nums;">${suf||''}${mod?` <span onclick="proySet('${key}',null)" title="volver a ${esPesos?pesos(base):String(base).replace('.',',')}" style="cursor:pointer;color:var(--accent);font-size:13px;">↺</span>`:''}`;
+  };
+  const supRow=(label,ctrl,nota)=>`<tr style="border-bottom:1px solid #f0ead8;"><td style="padding:7px 10px;font-size:12px;">${label}</td><td style="padding:7px 10px;text-align:right;white-space:nowrap;">${ctrl}</td><td style="padding:7px 10px;font-size:10px;color:var(--muted);">${nota}</td></tr>`;
+  let supH='';
+  meses.forEach(m=>{ const vi=ventaInfo[m]; supH+=supRow(`Venta TN esperada · ${mesNombre(m)}${m===mesCur?' (mes completo)':''}`,inp('venta_'+m,vi.valor,vi.modelo,true),`${vi.origen}${m===mesCur?' · ya vendido '+pesos(vendidoCur):''} · es el escenario esperado`); });
+  supH+=supRow('Comisión de Mercado Pago',inp('pctCob',pctCob,pctCobCalc,false,' %'),`costo de cobranza / venta TN de ${edrP.join(', ')} (EERR) · MP acredita en el momento y ya descontado`);
+  supH+=supRow('Envíos',inp('pctEnv',pctEnv,pctEnvCalc,false,' %'),'envíos / venta TN, mismos meses · no están en el flujo');
+  supH+=supRow('Compras de mercadería e insumos',inp('pctCmv',pctCmv,pctCmvCalc,false,' % de la venta'),`costo de ventas / venta TN, mismos meses · ${MES[mO-1]}: hacen falta ${pesos(compras[mesObj].necesario)}, hay ${pesos(compras[mesObj].cargadoCompras)} cargados en cheques y proveedores → se estiman ${pesos(compras[mesObj].falta)} más, los viernes`);
+  supH+=supRow('Publicidad por día'+(ultPub?' desde el '+fF(new Date(ultPub.fecha.getTime()+DAY)):''),inp('pubDia',pubDia,pubDiaBase,true),'sigue el último gasto diario cargado en el flujo (fuente PUBLICIDAD)');
+  estimados.filter(p=>p.editable).forEach(p=>{ supH+=supRow('Aguinaldo · '+fF(p.fecha),inp(p.editable,p.monto,p.base,true),'no está cargado: medio sueldo de cada uno (sin honorarios)'); });
+  meses.forEach(m=>{ supH+=supRow('Retiros de socios · '+mesNombre(m),inp('retiros_'+m,proyGet('retiros_'+m,0),0,true),'el día '+PROY_CFG.diaRetiros+' · en $0 salvo que se defina'); });
+  supH+=supRow('Repetir gastos fijos no cargados',`<label style="font-size:11px;cursor:pointer;"><input type="checkbox" ${usarRep?'checked':''} onchange="proySet('repetir',this.checked?1:0)" style="accent-color:#b89021;"> sí</label>`,'sueldos, alquiler, IIBB, servicios, tarjetas… del mes anterior que todavía no figuran: se repiten con la misma fecha y monto');
+  const provMes=cargados.filter(p=>/^05/.test(p.fuenteRaw)&&p.fecha>=iniMes);
+  const avisoProv=provMes.length
+    ?`<div style="font-size:11px;color:var(--muted);margin-top:10px;">Pagos a proveedores cargados para ${MES[mO-1]} (Nacho y otros): ${provMes.length} · ${pesos(provMes.reduce((s,p)=>s+p.monto,0))}.</div>`
+    :`<div style="margin-top:12px;padding:10px 14px;background:#fff8e6;border:1px solid #ecd9a0;border-radius:8px;font-size:12px;color:#7a5d0a;">⚠ No hay pagos a Nacho cargados para ${MES[mO-1]}. Se cargan en el flujo con fuente <b>05. PROVEEDORES</b> (fecha estimada, importe y cuenta) y entran acá solos.</div>`;
+  const grupos={}; estMes.forEach(p=>{ grupos[p.grupo]=(grupos[p.grupo]||0)+p.monto; });
+  const supuestos=`<div class="subsection" style="margin-bottom:26px;">
+    <div class="subsection-label" style="margin-bottom:10px;">Supuestos <span style="font-weight:400;color:var(--muted);text-transform:none;letter-spacing:normal;">· lo que cambies acá queda solo en este dispositivo, para simular (↺ vuelve al modelo)</span></div>
+    <div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-family:'Red Hat Display',sans-serif;min-width:640px;"><tbody>${supH}</tbody></table></div>
+    ${estMesT?`<div style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.7;">Estimado para ${MES[mO-1]} porque todavía no está cargado en el flujo: ${Object.entries(grupos).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`${k} <b>${pesos(v)}</b>`).join(' · ')}. Cada estimación desaparece sola cuando se carga el gasto real.</div>`:''}
+    ${avisoProv}
+    ${edrP.length?(()=>{ const resEdr=(edrS('01. ventas')-edrS('02. costo de ventas')-edrS('03. gastos'))/edrP.length, gen=ingMes-egMes;
+      return `<div style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.7;">Control de razonabilidad: el EERR de ${edrP.join(', ')} dejó un resultado promedio de <b>${conSigno(resEdr)}</b> por mes; esta proyección genera <b>${conSigno(gen)}</b> de caja en ${MES[mO-1]}. Si la diferencia es grande, falta cargar algo (o sobra).</div>`; })():''}
+  </div>`;
+
+  return controles+kpis+curva+tabla+supuestos;
 }
 
 // ── BOM DATA ─────────────────────────────────────────────────────
