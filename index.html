@@ -2759,15 +2759,35 @@ function finPagadosLocal(){
   try{ const c=JSON.parse(localStorage.getItem('kayaPagadosCache')||'null'); if(c&&Date.now()-c.ts<30*60*1000) return new Set(c.filas); }catch(e){}
   return new Set();
 }
-function finPagos(excluir){
+// Conceptos que se pueden destildar (pedido de Federico 28/11/2026: sacar "meta ads" de la cuenta sin
+// borrarlo del flujo, para mandarle a Ry la captura de lo que hay que pagar). Queda guardado en el
+// dispositivo (localStorage). Clave: cheques = la fuente entera; el resto = fuente · concepto (o ítem si no hay concepto).
+function finConcKey(fuenteRaw,conc,prov){
+  const f=(fuenteRaw||'').trim().replace(/^\d+\s*\.\s*/,'');
+  if(/CHEQUE/i.test(f)) return f;
+  return f+' · '+((conc||prov||'(sin detalle)').trim().toLowerCase());
+}
+function finConcOcultos(){ try{ return new Set(JSON.parse(localStorage.getItem('finConcOcultos')||'[]')); }catch(e){ return new Set(); } }
+function finConcToggle(k){
+  const s=finConcOcultos(); s.has(k)?s.delete(k):s.add(k);
+  try{ localStorage.setItem('finConcOcultos',JSON.stringify([...s])); }catch(e){}
+  renderFinanzas();
+}
+function finConcTodos(){ try{ localStorage.removeItem('finConcOcultos'); }catch(e){} renderFinanzas(); }
+let finConcPanel=false;
+const FIN_CONC_KEYS=[];
+function setFinConcPanel(){ finConcPanel=!finConcPanel; renderFinanzas(); }
+function finPagos(excluir,sinFiltroConc){
   excluir=excluir||FIN_EXCLUIR; // la proyección diaria pasa una lista más corta (incluye proveedores y retiros)
   const pagadosLocal=finPagadosLocal();
+  const ocultos=sinFiltroConc?new Set():finConcOcultos();
   const items=DATA.finanzas.filter(r=>{
     const f=(r['FUENTE']||'').trim();
     if(!f||excluir.includes(f)) return false;
     if(pagadosLocal.has(r._fila)) return false;
     const pagadoKey=Object.keys(r).find(k=>/pagado/i.test(k));
     if(pagadoKey&&(r[pagadoKey]||'').trim()) return false;
+    if(ocultos.size&&ocultos.has(finConcKey(f,r['CONCEPTO'],r['PROVEEDOR']))) return false;
     return (r['COMPUTABLE']||'').trim().toUpperCase()==='SI';
   }).map(r=>{
     const fuente=(r['FUENTE']||'').trim().replace(/^\d+\s*\.\s*/,'');
@@ -2776,7 +2796,7 @@ function finPagos(excluir){
     // gastos fijos: PROVEEDOR es el ítem y CONCEPTO la categoría; cheques: al revés (CONCEPTO=proveedor, PROVEEDOR=nº)
     const label=esCheque?[conc,prov?'cheque '+prov:''].filter(Boolean).join(' · '):[prov,conc].filter(Boolean).join(' · ');
     const detalle=esCheque?(prov?'cheque '+prov:conc):(prov||conc);
-    return {fila:r._fila,fuenteRaw:(r['FUENTE']||'').trim(),concRaw:conc,fecha:finDate(r['FECHA ESTIMADA']),fuente,concepto:esCheque?conc:(conc||'(sin concepto)'),detalle:detalle||'(sin detalle)',label:label||'(sin detalle)',monto:Math.abs(num(r['IMPORTE'])),cuenta:(r['CUENTA']||'').trim()};
+    return {fila:r._fila,ck:finConcKey(r['FUENTE'],conc,prov),fuenteRaw:(r['FUENTE']||'').trim(),concRaw:conc,fecha:finDate(r['FECHA ESTIMADA']),fuente,concepto:esCheque?conc:(conc||'(sin concepto)'),detalle:detalle||'(sin detalle)',label:label||'(sin detalle)',monto:Math.abs(num(r['IMPORTE'])),cuenta:(r['CUENTA']||'').trim()};
   }).filter(p=>p.fecha&&p.monto>0);
   // Sueldos agrupados: una línea por cuenta de pago (EFT / MP Ry) y vencimiento (pedido de Federico, jul 2026).
   // fila queda "674,676,…" para que la Lista de pagos marque todas las filas de la hoja juntas.
@@ -3273,13 +3293,51 @@ function renderFinanzas(){
 
   const avisoRec=`<div class="subsection" style="margin-bottom:28px;"><div style="background:var(--surface);border:1px dashed var(--border);border-radius:8px;padding:22px;text-align:center;font-size:12px;color:var(--muted);">La curva de reserva y la agenda de pagos aparecen cuando se conecte la hoja <strong>recopilador</strong> (publicarla como CSV y pasar el link).</div></div>`;
   // ── Pestañas del módulo ──
-  const finTabs=`<div class="tabs" style="margin-bottom:22px;">
+  let finTabsExtra='';
+  const finTabs0=`<div class="tabs" style="margin-bottom:22px;">
     <div class="tab ${finTab==='tablero'?'active':''}" onclick="setFinTab('tablero')">Tablero de control</div>
     <div class="tab ${finTab==='pagar'?'active':''}" onclick="setFinTab('pagar')">Lista de gastos por pagar</div>
     <div class="tab ${finTab==='almanaque'?'active':''}" onclick="setFinTab('almanaque')">Almanaque de cheques</div>
     <div class="tab ${finTab==='proy'?'active':''}" onclick="setFinTab('proy')">Proyección del mes</div>
   </div>`;
 
+  {
+    const ocultos=finConcOcultos();
+    const todos=finPagos(finTab==='proy'?['01. SALDOS']:FIN_EXCLUIR,true);
+    const grupos={};
+    todos.forEach(p=>{
+      const k=p.ck;
+      const g=(grupos[p.fuente]=grupos[p.fuente]||{});
+      const it=(g[k]=g[k]||{k,nombre:k.includes(' · ')?k.split(' · ').slice(1).join(' · '):'todos los cheques',n:0,t:0});
+      it.n+=p.filas?p.filas.length:1; it.t+=p.monto;
+    });
+    // conceptos ocultos que hoy no tienen pagos igual se listan, para poder volver a tildarlos
+    ocultos.forEach(k=>{ const f=k.split(' · ')[0]; const g=(grupos[f]=grupos[f]||{}); if(!g[k]) g[k]={k,nombre:k.includes(' · ')?k.split(' · ').slice(1).join(' · '):'todos los cheques',n:0,t:0}; });
+    const ocultosList=[...ocultos].map(k=>k.includes(' · ')?k.split(' · ').slice(1).join(' · '):k);
+    const barra=`<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:-8px 0 16px;font-size:11px;">
+      <button onclick="setFinConcPanel()" style="padding:4px 12px;border-radius:20px;border:1px solid ${ocultos.size?'#d9a441':'var(--border)'};background:${ocultos.size?'#fff6dc':'transparent'};color:${ocultos.size?'#8a6d10':'var(--muted)'};font-size:11px;cursor:pointer;font-family:inherit;">${finConcPanel?'▴':'▾'} Conceptos incluidos</button>
+      <span style="color:${ocultos.size?'#8a6d10':'var(--muted)'};">${ocultos.size?`no se suman: <b>${ocultosList.join(', ')}</b>`:'se suman todos'}</span>
+    </div>`;
+    let panel='';
+    if(finConcPanel){
+      FIN_CONC_KEYS.length=0;
+      const filasG=Object.keys(grupos).sort().map(f=>`<div style="min-width:220px;flex:1;">
+        <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);margin-bottom:6px;">${f}</div>
+        ${Object.values(grupos[f]).sort((a,b)=>b.t-a.t).map(it=>`<label style="display:flex;justify-content:space-between;gap:10px;align-items:center;padding:3px 0;font-size:12px;cursor:pointer;${ocultos.has(it.k)?'color:var(--muted);text-decoration:line-through;':''}">
+          <span><input type="checkbox" ${ocultos.has(it.k)?'':'checked'} onchange="finConcToggle(FIN_CONC_KEYS[${FIN_CONC_KEYS.push(it.k)-1}])" style="accent-color:#b89021;margin-right:6px;">${it.nombre}</span>
+          <span style="font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;">${it.n?it.n+' · '+pesos(it.t):'sin pagos'}</span></label>`).join('')}
+      </div>`).join('');
+      panel=`<div style="background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:14px 16px;margin-bottom:20px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap;">
+          <span style="font-size:11px;color:var(--muted);">Destildá lo que no quieras sumar. No se borra del flujo; queda guardado en este dispositivo.</span>
+          ${ocultos.size?`<span onclick="finConcTodos()" style="cursor:pointer;font-size:11px;color:var(--accent);">↺ volver a sumar todo</span>`:''}
+        </div>
+        <div style="display:flex;gap:24px;flex-wrap:wrap;">${filasG||'<span class="empty">Sin pagos cargados.</span>'}</div>
+      </div>`;
+    }
+    finTabsExtra=barra+panel;
+  }
+  const finTabs=finTabs0+finTabsExtra;
   if(finTab==='almanaque'){ el.innerHTML=finTabs+finAlmanaque(pagos,hoy); return; }
   if(finTab==='proy'){ el.innerHTML=finTabs+finProyeccion(hoy,cuentasRows,saldosFecha); return; }
 
@@ -3415,7 +3473,8 @@ function finProyeccion(hoy,cuentasRows,saldosFecha){
   // ── Egresos cargados (recopilador: impagos con COMPUTABLE=SI, incluye proveedores) ──
   const cargados=finPagos(PROY_FUENTES_EXCLUIR).filter(p=>p.fecha<=finMes);
   // Todas las filas (pagadas incluidas) para ver qué se repite mes a mes
-  const filas=DATA.finanzas.map(r=>({fuente:(r['FUENTE']||'').trim(),prov:(r['PROVEEDOR']||'').trim(),conc:(r['CONCEPTO']||'').trim(),monto:Math.abs(num(r['IMPORTE'])),fecha:finDate(r['FECHA ESTIMADA']),cuenta:(r['CUENTA']||'').trim()})).filter(r=>r.fecha&&r.monto>0);
+  const ocultosConc=finConcOcultos();
+  const filas=DATA.finanzas.map(r=>({fuente:(r['FUENTE']||'').trim(),prov:(r['PROVEEDOR']||'').trim(),conc:(r['CONCEPTO']||'').trim(),monto:Math.abs(num(r['IMPORTE'])),fecha:finDate(r['FECHA ESTIMADA']),cuenta:(r['CUENTA']||'').trim()})).filter(r=>r.fecha&&r.monto>0&&!ocultosConc.has(finConcKey(r.fuente,r.conc,r.prov)));
   const estimados=[];
   const usarRep=proyGet('repetir',1)===1;
   meses.forEach(m=>{
