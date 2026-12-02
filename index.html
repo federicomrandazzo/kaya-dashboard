@@ -3499,7 +3499,7 @@ function finProyeccion(hoy,cuentasRows,saldosFecha){
   const ocultosConc=finConcOcultos();
   const filas=DATA.finanzas.map(r=>({fuente:(r['FUENTE']||'').trim(),prov:(r['PROVEEDOR']||'').trim(),conc:(r['CONCEPTO']||'').trim(),monto:Math.abs(num(r['IMPORTE'])),fecha:finDate(r['FECHA ESTIMADA']),cuenta:(r['CUENTA']||'').trim()})).filter(r=>r.fecha&&r.monto>0&&!ocultosConc.has(finConcKey(r.fuente,r.conc,r.prov)));
   const estimados=[];
-  const usarRep=proyGet('repetir',1)===1;
+  const usarRep=proyGet('repetir',0)===1; // apagado por defecto (02/12/2026): el modelo toma lo que está en el flujo y nada más
   meses.forEach(m=>{
     const [y,mm]=m.split('-').map(Number);
     const ant=ym(new Date(y,mm-2,1));
@@ -3703,7 +3703,7 @@ function finProyeccion(hoy,cuentasRows,saldosFecha){
   supH+=secRow('Otros');
   estimados.filter(p=>p.editable).forEach(p=>{ supH+=supRow('Aguinaldo · '+fF(p.fecha),inp(p.editable,p.monto,p.base,true),'no está cargado: medio sueldo de cada uno (sin honorarios)'); });
   meses.forEach(m=>{ supH+=supRow('Retiros de socios · '+mesNombre(m),inp('retiros_'+m,proyGet('retiros_'+m,0),0,true),'el día '+PROY_CFG.diaRetiros+' · en $0 salvo que se defina'); });
-  supH+=supRow('Repetir gastos fijos no cargados',`<label style="font-size:11px;cursor:pointer;"><input type="checkbox" ${usarRep?'checked':''} onchange="proySet('repetir',this.checked?1:0)" style="accent-color:#b89021;"> sí</label>`,'sueldos, alquiler, IIBB, servicios, tarjetas… del mes anterior que todavía no figuran: se repiten con la misma fecha y monto');
+  supH+=supRow('Repetir gastos fijos no cargados',`<label style="font-size:11px;cursor:pointer;"><input type="checkbox" ${usarRep?'checked':''} onchange="proySet('repetir',this.checked?1:0)" style="accent-color:#b89021;"> sí</label>`,'apagado: la proyección toma solo lo cargado en el flujo · si se prende, repite los gastos fijos del mes anterior que no figuran (misma fecha y monto)');
   const provMes=cargados.filter(p=>/^05/.test(p.fuenteRaw)&&p.fecha>=iniMes);
   const avisoProv=provMes.length
     ?`<div style="margin-top:12px;padding:10px 14px;background:#fff8e6;border:1px solid #ecd9a0;border-radius:8px;font-size:12px;color:#7a5d0a;">⚠ Hay ${provMes.length} pagos a proveedores cargados en el flujo para ${MES[mO-1]} (${pesos(provMes.reduce((s,p)=>s+p.monto,0))}). Si alguno es de Nacho, se está contando dos veces: Nacho se proyecta acá arriba.</div>`
