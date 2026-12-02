@@ -3660,6 +3660,9 @@ function finProyeccion(hoy,cuentasRows,saldosFecha){
     filasH+=filaDia({i:'pre',f:hoy,venta:previos.reduce((s,d)=>s+d.venta,0),ingreso:previos.reduce((s,d)=>s+d.ingreso,0),eg:previos.flatMap(d=>d.eg),egT:previos.reduce((s,d)=>s+d.egT,0),saldo:ult.saldo,oper:ult.oper,extra:Math.min(...previos.map(d=>d.extra))},`<span style="color:var(--muted);">hoy ${fF(hoy)} → ${fF(ult.f)}</span>`);
   }
   filasH+=enMes.map(d=>filaDia(d)).join('');
+  // Total de lo sumable (venta, entra, sale) de las filas que se ven (pedido de Federico, 02/12/2026)
+  { const tot=k=>S.reduce((s,d)=>s+d[k],0), tdT='padding:8px 10px;text-align:right;font-variant-numeric:tabular-nums;font-size:12px;font-weight:700;';
+    filasH+=`<tr style="border-top:2px solid #d4c5a0;background:#faf7ef;"><td style="padding:8px 10px;font-size:12px;font-weight:700;">Total</td><td style="${tdT}">${pesos(tot('venta'))}</td><td style="${tdT}color:#27ae60;">+${pesos(tot('ingreso'))}</td><td style="${tdT}color:var(--accent3);">−${pesos(tot('egT'))}</td><td colspan="3"></td></tr>`; }
   const TH=(t,al,tip)=>`<th style="text-align:${al||'right'};font-size:10px;padding:7px 10px;"${tip?` title="${tip}"`:''}>${t}</th>`;
   const tabla=`<div class="subsection" style="margin-bottom:26px;">
     <div class="subsection-label" style="margin-bottom:10px;">Día por día · ${MES[mO-1]} <span style="font-weight:400;color:var(--muted);text-transform:none;letter-spacing:normal;">· tocá lo que sale para ver qué se paga</span></div>
